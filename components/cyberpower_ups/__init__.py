@@ -28,8 +28,7 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 16)
 
     # USB HID host support
-    # Hub support disabled for now — was preventing device detection entirely
-    # Low-speed devices (1.5Mbps UPS) may need a hub, but first get basic detection working
+    # Hub support enabled — required for CyberPower low-speed/hub-connected UPS models (e.g. PID 0x0601)
     add_idf_sdkconfig_option("CONFIG_USB_HOST_HUBS_SUPPORTED", True)
     add_idf_sdkconfig_option("CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK", True)
 

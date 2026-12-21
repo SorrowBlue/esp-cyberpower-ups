@@ -37,7 +37,7 @@ namespace esphome {
 namespace cyberpower_ups {
 
 static const char *const TAG = "cyberpower_ups";
-static const char *const FW_BUILD_ID = "cyberpower-ups build 2026-04-10-a";
+static const char *const FW_BUILD_ID = "cyberpower-ups build 2026-12-22-a";
 
 // CyberPower USB identifiers
 static constexpr uint16_t CYBERPOWER_VID = 0x0764;
@@ -555,6 +555,12 @@ class CyberpowerUpsComponent : public Component {
 
     xSemaphoreTake(data_mutex_, portMAX_DELAY);
     data_.connected = false;
+    data_.on_battery = false;
+    data_.charging = false;
+    data_.overload = false;
+    data_.battery_low_flag = false;
+    data_.replace_battery = false;
+    data_.shutdown_imminent = false;
     data_.power_state = PowerState::NORMAL;
     data_.power_fail_event_sent = false;
     xSemaphoreGive(data_mutex_);
@@ -867,6 +873,8 @@ class CyberpowerUpsComponent : public Component {
                            PD_USAGE_VOLTAGE, PD_COLL_OUTPUT);
     dump_usage_resolution_("BatteryVoltage", USAGE_PAGE_POWER_DEVICE,
                            PD_USAGE_VOLTAGE, PD_COLL_POWER_SUMMARY);
+    dump_usage_resolution_("BatterySysVolt", USAGE_PAGE_POWER_DEVICE,
+                           PD_USAGE_VOLTAGE, PD_COLL_BATTERY_SYSTEM);
     dump_usage_resolution_("RatingVoltage",  USAGE_PAGE_POWER_DEVICE,
                            PD_USAGE_CONFIG_VOLTAGE, PD_COLL_INPUT);
     dump_usage_resolution_("PercentLoad",    USAGE_PAGE_POWER_DEVICE,
@@ -916,15 +924,8 @@ class CyberpowerUpsComponent : public Component {
   bool read_field_value_(const HidField *field, int32_t &value) {
     if (!field) return false;
 
-    // Calculate report data size (max bit offset + size in this report)
-    size_t report_bytes = 0;
-    for (auto &f : report_map_.fields) {
-      if (f.report_id == field->report_id && f.report_type == field->report_type) {
-        size_t end = (f.bit_offset + f.bit_size + 7) / 8;
-        if (end > report_bytes) report_bytes = end;
-      }
-    }
-    if (report_bytes == 0) report_bytes = 8;
+    // Calculate report data size (including trailing padding bits)
+    size_t report_bytes = report_map_.report_byte_length(field->report_id, field->report_type);
 
     // GET_REPORT response includes report ID as first byte, so request +1
     size_t xfer_bytes = report_bytes + 1;
@@ -951,6 +952,35 @@ class CyberpowerUpsComponent : public Component {
     return true;
   }
 
+  // Try FEATURE first, and if that field exists but fails to read, fall back
+  // to an INPUT report carrying the same usage/collection.
+  bool read_usage_scaled_(uint16_t page, uint16_t usage, uint16_t coll, float &out) {
+    const HidField *f = report_map_.find(page, usage, coll, ReportType::FEATURE);
+    if (f && read_field_scaled_(f, out)) return true;
+    if (f && f->report_type == ReportType::FEATURE) {
+      const HidField *fin = report_map_.find(page, usage, coll, ReportType::INPUT);
+      if (fin && read_field_scaled_(fin, out)) return true;
+    }
+    return false;
+  }
+
+  bool read_usage_bool_(uint16_t page, uint16_t usage, uint16_t coll, bool &out) {
+    int32_t val;
+    const HidField *f = report_map_.find(page, usage, coll, ReportType::FEATURE);
+    if (f && read_field_value_(f, val)) {
+      out = (val != 0);
+      return true;
+    }
+    if (f && f->report_type == ReportType::FEATURE) {
+      const HidField *fin = report_map_.find(page, usage, coll, ReportType::INPUT);
+      if (fin && read_field_value_(fin, val)) {
+        out = (val != 0);
+        return true;
+      }
+    }
+    return false;
+  }
+
   // ── Write a single HID Feature Report (SET_REPORT) ────────
   bool write_hid_report_(uint8_t report_id, ReportType type, uint8_t *buf, size_t len) {
     uint8_t hid_type = (type == ReportType::INPUT) ? HID_REPORT_TYPE_INPUT : HID_REPORT_TYPE_FEATURE;
@@ -973,15 +1003,8 @@ class CyberpowerUpsComponent : public Component {
   bool set_field_value_(const HidField *field, int32_t value) {
     if (!field) return false;
 
-    // Report data size (max bit offset + size across this report ID)
-    size_t report_bytes = 0;
-    for (auto &f : report_map_.fields) {
-      if (f.report_id == field->report_id && f.report_type == field->report_type) {
-        size_t end = (f.bit_offset + f.bit_size + 7) / 8;
-        if (end > report_bytes) report_bytes = end;
-      }
-    }
-    if (report_bytes == 0) report_bytes = 8;
+    // Report data size (including trailing padding bits)
+    size_t report_bytes = report_map_.report_byte_length(field->report_id, field->report_type);
 
     // Buffer layout matches GET_REPORT: [report_id][data...]
     size_t xfer_bytes = report_bytes + 1;
@@ -1092,89 +1115,6 @@ class CyberpowerUpsComponent : public Component {
     log_ring_append_(msg);
   }
 
-  void poll_custom_ups_data_(UpsData &tmp) {
-    uint8_t buf[16];
-    int32_t val;
-
-    // 1. Utility Voltage (Report 15, INPUT, Byte 1-2)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(15, ReportType::INPUT, buf, 3)) {
-      val = buf[1] | (buf[2] << 8);
-      if (val > 0 && val < 400) {
-        tmp.utility_voltage = (float)val;
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 2. Output Voltage (Report 18, FEATURE, Byte 1-2)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(18, ReportType::FEATURE, buf, 3)) {
-      val = buf[1] | (buf[2] << 8);
-      if (val > 0 && val < 400) {
-        tmp.output_voltage = (float)val;
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 3. Battery Voltage (Report 11, INPUT, Byte 1-2 * 0.1, or fallback Report 41, FEATURE, Byte 2 * 0.2)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(11, ReportType::INPUT, buf, 3)) {
-      val = buf[1] | (buf[2] << 8);
-      if (val > 0 && val < 600) {
-        tmp.battery_voltage = (float)val * 0.1f;
-      }
-    } else {
-      memset(buf, 0, sizeof(buf));
-      if (read_hid_report_(41, ReportType::FEATURE, buf, 3)) {
-        if (buf[2] > 0) {
-          tmp.battery_voltage = (float)buf[2] * 0.2f;
-        }
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 4. Battery Capacity & Runtime (Report 8, FEATURE, 6 bytes)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(8, ReportType::FEATURE, buf, 6)) {
-      if (buf[1] <= 100) {
-        tmp.battery_capacity = (float)buf[1];
-      }
-      val = buf[2] | (buf[3] << 8);
-      tmp.remaining_runtime_sec = (float)val;
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 5. Apparent Power (Load) & Load Percent (Report 29, INPUT, Byte 1-2)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(24, ReportType::FEATURE, buf, 6)) {
-      tmp.rating_power_va = (float)(buf[3] | (buf[4] << 8));
-      tmp.rating_power_w = tmp.rating_power_va * 0.6f;
-      if (buf[2] == 3) tmp.rating_voltage = 120.0f;
-      else if (buf[2] == 7) tmp.rating_voltage = 230.0f;
-      else tmp.rating_voltage = 100.0f;
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(29, ReportType::INPUT, buf, 3)) {
-      val = buf[1] | (buf[2] << 8);
-      float rating_w = (tmp.rating_power_w > 0) ? tmp.rating_power_w : 720.0f;
-      tmp.load_percent = ((float)val / rating_w) * 100.0f;
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 6. Binary status (Report 11, INPUT, Byte 1)
-    memset(buf, 0, sizeof(buf));
-    if (read_hid_report_(11, ReportType::INPUT, buf, 3)) {
-      uint8_t stat = buf[1];
-      tmp.ac_present = (stat & 0x01) != 0;
-      tmp.on_battery = (stat & 0x04) != 0;
-      tmp.charging = (stat & 0x02) != 0;
-      tmp.battery_low_flag = (stat & 0x08) != 0;
-      tmp.overload = (stat & 0x20) != 0;
-    }
-  }
-
   // ── Poll all UPS data ─────────────────────────────────────
   // USB control transfers take ~100-200ms each × ~15 fields = ~2-3s total.
   // We build a local snapshot WITHOUT holding data_mutex_ (USB transfers would
@@ -1188,73 +1128,74 @@ class CyberpowerUpsComponent : public Component {
     tmp = data_;
     xSemaphoreGive(data_mutex_);
 
-    if (this->product_id_ == 0x0601) {
-      poll_custom_ups_data_(tmp);
+    float fval;
+
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_INPUT, fval))
+      tmp.utility_voltage = fval;
+
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_OUTPUT, fval)) {
+      tmp.output_voltage = fval;
     } else {
-      int32_t val;
-      float   fval;
-
-      auto *f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_INPUT);
-      if (f && read_field_scaled_(f, fval)) tmp.utility_voltage = fval;
-
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_OUTPUT);
-      if (f && read_field_scaled_(f, fval)) {
-        tmp.output_voltage = fval;
-      } else {
-        // No Output collection: on a line-interactive UPS running on mains
-        // the output tracks the input closely enough to stand in for it.
-        tmp.output_voltage = tmp.utility_voltage;
-      }
-
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_POWER_SUMMARY);
-      if (f && read_field_scaled_(f, fval)) tmp.battery_voltage = fval;
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_REMAINING_CAPACITY);
-      if (f && read_field_scaled_(f, fval)) tmp.battery_capacity = fval;
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_RUNTIME_TO_EMPTY);
-      if (f && read_field_scaled_(f, fval)) tmp.remaining_runtime_sec = fval;
-
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_PERCENT_LOAD);
-      if (f && read_field_scaled_(f, fval)) tmp.load_percent = fval;
-
-      // Nominal mains voltage lives in the Input collection; the
-      // PowerSummary copy is the nominal *battery* voltage (24 V here).
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_VOLTAGE, PD_COLL_INPUT);
-      if (f && read_field_scaled_(f, fval)) tmp.rating_voltage = fval;
-
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_APPARENT_POWER);
-      if (f && read_field_scaled_(f, fval)) tmp.rating_power_va = fval;
-      // rating_power_va may also come from model name (set during connect)
-
-      // Nameplate active power. Reporting it removes the need to guess a
-      // power factor when converting percent load into watts.
-      f = report_map_.find(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_ACTIVE_POWER);
-      if (f && read_field_scaled_(f, fval)) tmp.rating_power_w = fval;
-
-      // ── Binary status ──
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_AC_PRESENT);
-      if (f && read_field_value_(f, val)) tmp.ac_present = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_DISCHARGING);
-      if (f && read_field_value_(f, val)) tmp.on_battery = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_CHARGING);
-      if (f && read_field_value_(f, val)) tmp.charging = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_OVERLOAD);
-      if (f && read_field_value_(f, val)) tmp.overload = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_BELOW_REMAINING_CAP);
-      if (f && read_field_value_(f, val)) tmp.battery_low_flag = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_NEED_REPLACEMENT);
-      if (f && read_field_value_(f, val)) tmp.replace_battery = (val != 0);
-
-      f = report_map_.find(USAGE_PAGE_BATTERY, BAT_USAGE_SHUTDOWN_IMMINENT);
-      if (f && read_field_value_(f, val)) tmp.shutdown_imminent = (val != 0);
+      // No Output collection: on a line-interactive UPS running on mains
+      // the output tracks the input closely enough to stand in for it.
+      tmp.output_voltage = tmp.utility_voltage;
     }
+
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_POWER_SUMMARY, fval) ||
+        read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_VOLTAGE, PD_COLL_BATTERY_SYSTEM, fval)) {
+      tmp.battery_voltage = fval;
+    }
+
+    if (read_usage_scaled_(USAGE_PAGE_BATTERY, BAT_USAGE_REMAINING_CAPACITY, 0, fval))
+      tmp.battery_capacity = fval;
+
+    if (read_usage_scaled_(USAGE_PAGE_BATTERY, BAT_USAGE_RUNTIME_TO_EMPTY, 0, fval))
+      tmp.remaining_runtime_sec = fval;
+
+    // Nominal mains voltage lives in the Input collection; the
+    // PowerSummary copy is the nominal *battery* voltage (24 V here).
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_VOLTAGE, PD_COLL_INPUT, fval))
+      tmp.rating_voltage = fval;
+
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_APPARENT_POWER, 0, fval))
+      tmp.rating_power_va = fval;
+    // rating_power_va may also come from model name (set during connect)
+
+    // Nameplate active power. Reporting it removes the need to guess a
+    // power factor when converting percent load into watts.
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_CONFIG_ACTIVE_POWER, 0, fval))
+      tmp.rating_power_w = fval;
+
+    if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_PERCENT_LOAD, 0, fval)) {
+      tmp.load_percent = fval;
+    } else if (read_usage_scaled_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_ACTIVE_POWER, 0, fval)) {
+      float rating_w = (tmp.rating_power_w > 0) ? tmp.rating_power_w : (tmp.rating_power_va * 0.65f);
+      if (rating_w > 0) tmp.load_percent = (fval / rating_w) * 100.0f;
+    }
+
+    // ── Binary status ──
+    bool bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_AC_PRESENT, 0, bval))
+      tmp.ac_present = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_DISCHARGING, 0, bval))
+      tmp.on_battery = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_CHARGING, 0, bval))
+      tmp.charging = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_OVERLOAD, 0, bval))
+      tmp.overload = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_BELOW_REMAINING_CAP, 0, bval))
+      tmp.battery_low_flag = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_NEED_REPLACEMENT, 0, bval))
+      tmp.replace_battery = bval;
+
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_SHUTDOWN_IMMINENT, 0, bval))
+      tmp.shutdown_imminent = bval;
 
     // ── State Machine (operates on local snapshot) ──
     update_power_state_on_(tmp);
@@ -1277,7 +1218,7 @@ class CyberpowerUpsComponent : public Component {
     // briefly report a low capacity). Do NOT treat that as a power failure,
     // or shutdown automations would fire during a routine test.
     if (test_active_until_ms_ != 0) {
-      if (now < test_active_until_ms_) {
+      if ((int32_t)(now - test_active_until_ms_) < 0) {
         if (d.power_state != PowerState::NORMAL) {
           d.power_state = PowerState::NORMAL;
           d.power_fail_event_sent = false;

@@ -142,9 +142,19 @@ static esp_err_t root_handler_(httpd_req_t *req) {
   httpd_resp_send_chunk(req, buf, len);
 
   // Sensor values
-  float load_watt = (data.rating_power_va > 0 && data.load_percent > 0)
-    ? (data.load_percent / 100.0f * data.rating_power_va * 0.6f)  // PF ~0.6 for typical UPS
-    : 0;
+  float load_watt = 0;
+  if (data.load_percent > 0) {
+    if (data.rating_power_w > 0)
+      load_watt = data.load_percent / 100.0f * data.rating_power_w;
+    else if (data.rating_power_va > 0)
+      load_watt = data.load_percent / 100.0f * data.rating_power_va * 0.6f;  // PF ~0.6 fallback
+  }
+
+  char rating_str[48];
+  if (data.rating_power_w > 0)
+    snprintf(rating_str, sizeof(rating_str), "%.0f VA / %.0f W", data.rating_power_va, data.rating_power_w);
+  else
+    snprintf(rating_str, sizeof(rating_str), "%.0f VA", data.rating_power_va);
 
   len = snprintf(buf, sizeof(buf),
     "<div class='card'><h2>Readings</h2><div class='grid'>"
@@ -152,6 +162,8 @@ static esp_err_t root_handler_(httpd_req_t *req) {
     "<span class='value'>%.0f V</span></div>"
     "<div class='item'><span class='label'>Output Voltage</span>"
     "<span class='value'>%.0f V</span></div>"
+    "<div class='item'><span class='label'>Battery Voltage</span>"
+    "<span class='value'>%.1f V</span></div>"
     "<div class='item'><span class='label'>Battery Capacity</span>"
     "<span class='value'>%.0f %%</span></div>"
     "<div class='item'><span class='label'>Remaining Runtime</span>"
@@ -159,12 +171,13 @@ static esp_err_t root_handler_(httpd_req_t *req) {
     "<div class='item'><span class='label'>Load</span>"
     "<span class='value'>%.0f W (%.0f %%)</span></div>"
     "<div class='item'><span class='label'>Rating Power</span>"
-    "<span class='value'>%.0f VA</span></div>"
+    "<span class='value'>%s</span></div>"
     "</div></div>",
     data.utility_voltage, data.output_voltage,
+    data.battery_voltage,
     data.battery_capacity, data.remaining_runtime_sec / 60.0f,
     load_watt, data.load_percent,
-    data.rating_power_va);
+    rating_str);
 
   httpd_resp_send_chunk(req, buf, len);
 

@@ -97,6 +97,8 @@ enum class HidItemType : uint8_t {
   FEATURE         = 0xB0,  // Main
   UNIT            = 0x64,  // Global
   UNIT_EXPONENT   = 0x54,  // Global
+  PUSH            = 0xA4,  // Global
+  POP             = 0xB4,  // Global
 };
 
 // Which report types carry this field?
@@ -124,6 +126,24 @@ struct HidField {
 // Parsed report descriptor with all fields we care about
 struct HidReportMap {
   std::vector<HidField> fields;
+  uint16_t report_bit_lengths[3][256] = {};
+
+  // Return report payload length in bytes (excluding report_id), including
+  // trailing padding bits tracked during descriptor parsing.
+  size_t report_byte_length(uint8_t report_id, ReportType type) const {
+    uint8_t rt_idx = (uint8_t)type - 1;
+    if (rt_idx < 3 && report_bit_lengths[rt_idx][report_id] > 0) {
+      return (size_t)((report_bit_lengths[rt_idx][report_id] + 7) / 8);
+    }
+    size_t report_bytes = 0;
+    for (auto &f : fields) {
+      if (f.report_id == report_id && f.report_type == type) {
+        size_t end = (f.bit_offset + f.bit_size + 7) / 8;
+        if (end > report_bytes) report_bytes = end;
+      }
+    }
+    return (report_bytes > 0) ? report_bytes : 8;
+  }
 
   // Find a field by usage page + usage, optionally restricted to the
   // collection that encloses it.
@@ -181,43 +201,57 @@ struct HidReportMap {
 // collection inside Input; for our purposes that is still Input, so
 // Flow is deliberately not in the list. Falls back to the innermost
 // collection when nothing matches, and to 0 at the top level.
-static uint16_t scoping_collection(const uint16_t *stack, size_t depth) {
+struct CollEntry {
+  uint16_t usage_page;
+  uint16_t usage;
+};
+
+static uint16_t scoping_collection(const CollEntry *stack, size_t depth) {
   for (size_t i = depth; i-- > 0;) {
-    switch (stack[i]) {
-      case PD_COLL_INPUT:
-      case PD_COLL_OUTPUT:
-      case PD_COLL_POWER_SUMMARY:
-      case PD_COLL_BATTERY_SYSTEM:
-        return stack[i];
-      default:
-        break;
+    if (stack[i].usage_page == USAGE_PAGE_POWER_DEVICE) {
+      switch (stack[i].usage) {
+        case PD_COLL_INPUT:
+        case PD_COLL_OUTPUT:
+        case PD_COLL_POWER_SUMMARY:
+        case PD_COLL_BATTERY_SYSTEM:
+          return stack[i].usage;
+        default:
+          break;
+      }
     }
   }
-  return depth ? stack[depth - 1] : 0;
+  return depth ? stack[depth - 1].usage : 0;
 }
 
 static bool parse_report_descriptor(const uint8_t *desc, size_t len, HidReportMap &map) {
-  // Global state
-  uint16_t usage_page = 0;
-  uint8_t  report_id = 0;
-  uint16_t report_size = 0;
-  uint16_t report_count = 0;
-  int32_t  logical_min = 0;
-  int32_t  logical_max = 0;
-  int8_t   unit_exponent = 0;
-  uint32_t unit = 0;
+  // Global state (stacked on PUSH/POP)
+  struct GlobalState {
+    uint16_t usage_page = 0;
+    uint8_t  report_id = 0;
+    uint16_t report_size = 0;
+    uint16_t report_count = 0;
+    int32_t  logical_min = 0;
+    int32_t  logical_max = 0;
+    int8_t   unit_exponent = 0;
+    uint32_t unit = 0;
+  };
+  GlobalState g;
+  static constexpr size_t MAX_GLOBAL_STACK = 4;
+  GlobalState global_stack[MAX_GLOBAL_STACK];
+  size_t      global_depth = 0;
 
   // Local state (usage stack for multi-usage fields)
   static constexpr size_t MAX_USAGES = 64;
   uint16_t usages[MAX_USAGES];
+  uint16_t usage_pages[MAX_USAGES];
   size_t   usage_count = 0;
 
   // Open COLLECTIONs, innermost last. Depth 12 is far beyond anything a
   // Power Device descriptor nests; deeper input is clamped rather than
   // overflowing, and the extra levels simply do not scope anything.
   static constexpr size_t MAX_COLL_DEPTH = 12;
-  uint16_t coll_stack[MAX_COLL_DEPTH];
-  size_t   coll_depth = 0;
+  CollEntry coll_stack[MAX_COLL_DEPTH];
+  size_t    coll_depth = 0;
 
   // Track bit offset per report_id (separate for input/feature/output)
   // Key: (report_type << 8) | report_id → bit offset
@@ -258,38 +292,55 @@ static bool parse_report_descriptor(const uint8_t *desc, size_t len, HidReportMa
     switch (item_tag) {
       // ── Global items ──
       case (uint8_t)HidItemType::USAGE_PAGE:
-        usage_page = (uint16_t)data_unsigned;
+        g.usage_page = (uint16_t)data_unsigned;
         break;
       case (uint8_t)HidItemType::REPORT_ID:
-        report_id = (uint8_t)data_unsigned;
+        g.report_id = (uint8_t)data_unsigned;
         break;
       case (uint8_t)HidItemType::REPORT_SIZE:
-        report_size = (uint16_t)data_unsigned;
+        g.report_size = (uint16_t)data_unsigned;
         break;
       case (uint8_t)HidItemType::REPORT_COUNT:
-        report_count = (uint16_t)data_unsigned;
+        g.report_count = (uint16_t)data_unsigned;
         break;
       case (uint8_t)HidItemType::LOGICAL_MINIMUM:
-        logical_min = data_signed;
+        g.logical_min = data_signed;
         break;
       case (uint8_t)HidItemType::LOGICAL_MAXIMUM:
-        logical_max = data_signed;
+        g.logical_max = data_signed;
         break;
       case (uint8_t)HidItemType::UNIT_EXPONENT:
-        unit_exponent = (int8_t)(data_unsigned & 0x0F);
-        if (unit_exponent > 7) unit_exponent -= 16;  // nibble sign extension
+        g.unit_exponent = (int8_t)(data_unsigned & 0x0F);
+        if (g.unit_exponent > 7) g.unit_exponent -= 16;  // nibble sign extension
         break;
       case (uint8_t)HidItemType::UNIT:
         // Needed to interpret UNIT_EXPONENT: the declared exponent is
         // relative to the unit's own built-in scale. See
         // hid_unit_exponent() at the bottom of this file.
-        unit = data_unsigned;
+        g.unit = data_unsigned;
+        break;
+      case (uint8_t)HidItemType::PUSH:
+        if (global_depth < MAX_GLOBAL_STACK)
+          global_stack[global_depth++] = g;
+        break;
+      case (uint8_t)HidItemType::POP:
+        if (global_depth > 0)
+          g = global_stack[--global_depth];
         break;
 
       // ── Local items ──
       case (uint8_t)HidItemType::USAGE:
-        if (usage_count < MAX_USAGES)
-          usages[usage_count++] = (uint16_t)data_unsigned;
+        if (usage_count < MAX_USAGES) {
+          if (item_size == 4) {
+            // Extended Usage: upper 16 bits = usage page, lower 16 bits = usage ID
+            usage_pages[usage_count] = (uint16_t)(data_unsigned >> 16);
+            usages[usage_count] = (uint16_t)(data_unsigned & 0xFFFF);
+          } else {
+            usage_pages[usage_count] = g.usage_page;
+            usages[usage_count] = (uint16_t)data_unsigned;
+          }
+          usage_count++;
+        }
         break;
 
       // ── Main items (Input, Output, Feature) ──
@@ -302,25 +353,28 @@ static bool parse_report_descriptor(const uint8_t *desc, size_t len, HidReportMa
         else rt = ReportType::FEATURE;
 
         uint8_t rt_idx = (uint8_t)rt - 1;
-        bool is_constant = (data_unsigned & 0x01);  // bit 0 = Constant
 
-        for (uint16_t i = 0; i < report_count; i++) {
-          if (!is_constant && i < usage_count) {
+        for (uint16_t i = 0; i < g.report_count; i++) {
+          // Keep Constant items that carry an explicit Usage: CyberPower
+          // PID 0x0601 declares read-only measurements and status flags as
+          // Constant (0x01). Pure padding Constant items have no Usage
+          // (usage_count == 0) and are still skipped while advancing offset.
+          if (i < usage_count) {
             HidField field;
-            field.usage_page = usage_page;
+            field.usage_page = usage_pages[i];
             field.usage = usages[i];
-            field.report_id = report_id;
+            field.report_id = g.report_id;
             field.report_type = rt;
-            field.bit_offset = bit_offsets[rt_idx][report_id];
-            field.bit_size = report_size;
-            field.logical_min = logical_min;
-            field.logical_max = logical_max;
-            field.unit_exponent = unit_exponent;
-            field.unit = unit;
+            field.bit_offset = bit_offsets[rt_idx][g.report_id];
+            field.bit_size = g.report_size;
+            field.logical_min = g.logical_min;
+            field.logical_max = g.logical_max;
+            field.unit_exponent = g.unit_exponent;
+            field.unit = g.unit;
             field.collection = scoping_collection(coll_stack, coll_depth);
             map.fields.push_back(field);
           }
-          bit_offsets[rt_idx][report_id] += report_size;
+          bit_offsets[rt_idx][g.report_id] += g.report_size;
         }
 
         // Reset local state after Main item
@@ -330,10 +384,15 @@ static bool parse_report_descriptor(const uint8_t *desc, size_t len, HidReportMa
 
       case (uint8_t)HidItemType::COLLECTION:
         // The collection takes the first unused local Usage (HID 1.11,
-        // 6.2.2.4). Keeping that on a stack is what lets an otherwise
-        // ambiguous measurement usage be resolved later.
-        if (coll_depth < MAX_COLL_DEPTH)
-          coll_stack[coll_depth++] = (usage_count > 0) ? usages[0] : 0;
+        // 6.2.2.4). Keeping both page and usage on a stack prevents vendor
+        // collections (e.g. 0xFF01/0x001A) from colliding with Power Device
+        // collections (e.g. 0x0084/0x001A Input).
+        if (coll_depth < MAX_COLL_DEPTH) {
+          coll_stack[coll_depth] = (usage_count > 0)
+            ? CollEntry{ usage_pages[0], usages[0] }
+            : CollEntry{ g.usage_page, 0 };
+          coll_depth++;
+        }
         usage_count = 0;
         break;
 
@@ -349,6 +408,7 @@ static bool parse_report_descriptor(const uint8_t *desc, size_t len, HidReportMa
     pos += 1 + item_size;
   }
 
+  memcpy(map.report_bit_lengths, bit_offsets, sizeof(bit_offsets));
   return !map.fields.empty();
 }
 
