@@ -1,7 +1,12 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
-from esphome.components.esp32 import add_idf_sdkconfig_option, include_builtin_idf_component
+from esphome.components.esp32 import (
+    add_idf_component,
+    add_idf_sdkconfig_option,
+    idf_version,
+    include_builtin_idf_component,
+)
 
 DEPENDENCIES = ["network"]
 CODEOWNERS = []
@@ -24,8 +29,15 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE", 1024)
 
     # HTTP server for status web UI
+    include_builtin_idf_component("esp_http_server")
     add_idf_sdkconfig_option("CONFIG_HTTPD_MAX_REQ_HDR_LEN", 1024)
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 16)
+
+    # USB Host library moved to managed component espressif/usb in ESP-IDF v6.0+
+    if idf_version() >= cv.Version(6, 0, 0):
+        add_idf_component(name="espressif/usb", ref="^1.6.1")
+    else:
+        include_builtin_idf_component("usb")
 
     # USB HID host support
     # Hub support enabled — required for CyberPower low-speed/hub-connected UPS models (e.g. PID 0x0601)

@@ -347,6 +347,8 @@ class CyberpowerUpsComponent : public Component {
         log_ring_append_("USB device disconnected");
         self->handle_disconnect_();
         break;
+      default:
+        break;
     }
   }
 
