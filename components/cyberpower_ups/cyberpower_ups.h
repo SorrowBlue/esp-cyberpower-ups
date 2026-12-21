@@ -37,7 +37,7 @@ namespace esphome {
 namespace cyberpower_ups {
 
 static const char *const TAG = "cyberpower_ups";
-static const char *const FW_BUILD_ID = "cyberpower-ups build 2026-12-22-a";
+static const char *const FW_BUILD_ID = "cyberpower-ups build 2026-12-22-b";
 
 // CyberPower USB identifiers
 static constexpr uint16_t CYBERPOWER_VID = 0x0764;
@@ -1187,8 +1187,10 @@ class CyberpowerUpsComponent : public Component {
     if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_CHARGING, 0, bval))
       tmp.charging = bval;
 
-    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_OVERLOAD, 0, bval))
+    if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_OVERLOAD, 0, bval) ||
+        read_usage_bool_(USAGE_PAGE_POWER_DEVICE, PD_USAGE_OVERLOAD, 0, bval)) {
       tmp.overload = bval;
+    }
 
     if (read_usage_bool_(USAGE_PAGE_BATTERY, BAT_USAGE_BELOW_REMAINING_CAP, 0, bval))
       tmp.battery_low_flag = bval;

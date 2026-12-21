@@ -52,7 +52,8 @@ static constexpr uint16_t PD_USAGE_CONFIG_CURRENT   = 0x0041;
 static constexpr uint16_t PD_USAGE_CONFIG_FREQUENCY = 0x0042;
 static constexpr uint16_t PD_USAGE_CONFIG_APPARENT_POWER = 0x0043;
 static constexpr uint16_t PD_USAGE_CONFIG_ACTIVE_POWER   = 0x0044;
-static constexpr uint16_t PD_USAGE_SWITCHABLE       = 0x006B;
+static constexpr uint16_t PD_USAGE_OVERLOAD               = 0x0065;
+static constexpr uint16_t PD_USAGE_SWITCHABLE             = 0x006B;
 
 // ── Power Device Page (0x84) — writable command usages ──────
 // These live in FEATURE reports and are written via SET_REPORT to
